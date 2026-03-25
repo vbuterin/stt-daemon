@@ -75,13 +75,17 @@ def _get_silero():
                 verbose=False,
             )
             _silero_model = (model, utils[0])
-    return _silero_model
+        # Return inside the lock so the assignment is fully visible
+        return _silero_model
 
 def has_speech(audio: np.ndarray) -> bool:
     if len(audio) < 512:
         return False
     model, get_ts = _get_silero()
     t = torch.from_numpy(audio.copy())
+    # Reset LSTM hidden state before each full-window call so stale state
+    # from previous ticks does not affect boundary detection.
+    model.reset_states()
     return len(get_ts(t, model, sampling_rate=SAMPLE_RATE)) > 0
 
 
@@ -93,34 +97,68 @@ def norm(w: Word) -> str:
 def local_agreement(buffer: list[Word], new: list[Word]) -> tuple[list[Word], list[Word]]:
     """
     Compare `buffer` (last tick's hypothesis) with `new` (this tick's
-    hypothesis) and commit the longest common prefix.
+    hypothesis) and commit the longest common prefix using an LCS-based
+    match rather than positional equality.
+
+    Positional equality breaks on repeated words (e.g. "the cat the" vs
+    "the the cat"). LCS finds the true common prefix regardless of
+    repetition, matching the algorithm described in the whisper-streaming
+    paper (Maciej Pióro, UFAL).
 
     Returns (committed, next_buffer) where:
       - committed  : words both ticks agree on, from the front
       - next_buffer: new becomes the hypothesis for the next tick
     """
+    m, n = len(buffer), len(new)
+
+    # Build LCS table — O(m*n), small in practice (10–40 words per window)
+    dp = [[0] * (n + 1) for _ in range(m + 1)]
+    for i in range(1, m + 1):
+        for j in range(1, n + 1):
+            if norm(buffer[i - 1]) == norm(new[j - 1]):
+                dp[i][j] = dp[i - 1][j - 1] + 1
+            else:
+                dp[i][j] = max(dp[i - 1][j], dp[i][j - 1])
+
+    # Traceback the LCS
+    lcs = []
+    i, j = m, n
+    while i > 0 and j > 0:
+        if norm(buffer[i - 1]) == norm(new[j - 1]):
+            lcs.append((i - 1, j - 1))
+            i -= 1
+            j -= 1
+        elif dp[i - 1][j] > dp[i][j - 1]:
+            i -= 1
+        else:
+            j -= 1
+    lcs.reverse()
+
+    # Commit the longest prefix of the LCS that is contiguous from (0, 0)
     committed = []
-    i = 0
-    while i < len(buffer) and i < len(new):
-        if norm(buffer[i]) == norm(new[i]):
-            committed.append(new[i])  # take new's timestamps (more recent)
-            i += 1
+    bi, ni = 0, 0
+    for b_idx, n_idx in lcs:
+        if b_idx == bi and n_idx == ni:
+            committed.append(new[n_idx])  # take new's timestamps (more recent)
+            bi += 1
+            ni += 1
         else:
             break
+
     return committed, new
 
 
 # ── audio helpers ─────────────────────────────────────────────────────────────
 
-def get_audio(chunks: list[np.ndarray]) -> tuple[np.ndarray, float]:
+def get_audio(chunks: list[np.ndarray]) -> np.ndarray:
     """
-    Concatenate all chunks. Returns (audio, 0.0) — offset is always 0
-    because chunks are trimmed to start at the last commit boundary.
-    The caller tracks the absolute committed_time separately.
+    Concatenate all chunks and return a single float32 array.
+    chunks are always trimmed to start at the last commit boundary;
+    committed_time is tracked separately in main().
     """
     if not chunks:
-        return np.zeros(0, dtype=np.float32), 0.0
-    return np.concatenate(chunks).astype(np.float32), 0.0
+        return np.zeros(0, dtype=np.float32)
+    return np.concatenate(chunks).astype(np.float32)
 
 
 def trim_chunks(chunks: list[np.ndarray], keep_from_seconds: float) -> list[np.ndarray]:
@@ -171,11 +209,12 @@ def transcribe(model, audio: np.ndarray, committed_time: float,
 # ── AudioCapture ──────────────────────────────────────────────────────────────
 
 class AudioCapture:
-    def __init__(self, chunks: list, device=None, blocksize=4096):
+    def __init__(self, chunks: list, chunks_lock: threading.Lock,
+                 device=None, blocksize=4096):
         self._chunks = chunks
+        self._chunks_lock = chunks_lock
         self._device = device
         self._blocksize = blocksize
-        self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
@@ -186,7 +225,9 @@ class AudioCapture:
         self._thread.join(timeout=5)
 
     def push(self, samples: np.ndarray):
-        with self._lock:
+        # Use the shared chunks_lock so the main loop and the audio callback
+        # never mutate the list concurrently.
+        with self._chunks_lock:
             self._chunks.append(samples.astype(np.float32).copy())
 
     def _run(self):
@@ -203,21 +244,23 @@ class AudioCapture:
 # ── LineWriter ────────────────────────────────────────────────────────────────
 
 class LineWriter:
+    """
+    Overwrites the current terminal line in-place.
+
+    Uses ANSI CR + erase-to-EOL (\r\033[K) instead of counting backspaces.
+    The backspace approach counts Python string characters, not terminal
+    display columns — it breaks on multibyte scripts (Arabic, CJK) where
+    each character occupies 2 terminal columns. ANSI erase works correctly
+    on all POSIX terminals regardless of character width.
+    """
     def __init__(self):
         self._current = ""
 
     def write(self, text: str):
-        old, new = self._current, text
-        prefix = 0
-        for a, b in zip(old, new):
-            if a == b: prefix += 1
-            else: break
-        erase = len(old) - prefix
-        if erase:
-            sys.stdout.write("\b" * erase + " " * erase + "\b" * erase)
-        sys.stdout.write(new[prefix:])
-        sys.stdout.flush()
-        self._current = new
+        if text != self._current:
+            sys.stdout.write("\r\033[K" + text)
+            sys.stdout.flush()
+            self._current = text
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
@@ -258,12 +301,14 @@ def main():
     print(f"[daemon] Loading faster-whisper '{args.model}' on {device}...", file=sys.stderr)
     model = WhisperModel(args.model, device=device, compute_type=compute_type)
 
-    chunks:    list[np.ndarray] = []
-    committed: list[Word]       = []  # final, frozen output
-    buffer:    list[Word]       = []  # last tick's hypothesis
-    committed_time: float       = 0.0 # absolute recording time at chunks[0]
-    writer = LineWriter()
-    capture = AudioCapture(chunks=chunks, device=args.device, blocksize=args.blocksize)
+    chunks:      list[np.ndarray] = []
+    chunks_lock: threading.Lock   = threading.Lock()
+    committed:   list[Word]       = []  # final, frozen output
+    buffer:      list[Word]       = []  # last tick's hypothesis
+    committed_time: float         = 0.0 # absolute recording time at chunks[0]
+    writer  = LineWriter()
+    capture = AudioCapture(chunks=chunks, chunks_lock=chunks_lock,
+                           device=args.device, blocksize=args.blocksize)
 
     stop = threading.Event()
     def _shutdown(sig, frame): stop.set()
@@ -278,7 +323,11 @@ def main():
         now = time.monotonic()
         if now >= next_tick:
 
-            audio, _ = get_audio(chunks)
+            # Read chunks under the lock; transcribe outside it so the audio
+            # callback is never blocked for the duration of a Whisper call.
+            with chunks_lock:
+                audio = get_audio(chunks)
+
             speech_detected = has_speech(audio)
 
             if speech_detected:
@@ -291,10 +340,15 @@ def main():
                 if newly_committed:
                     committed.extend(newly_committed)
                     last_commit = newly_committed[-1]["end"]
-                    # Trim chunks to just after the last committed word.
                     trim_to = last_commit - committed_time
-                    chunks[:] = trim_chunks(chunks, trim_to)
-                    committed_time = last_commit
+
+                    # Only advance committed_time if trim actually produced
+                    # audio — prevents timestamp drift on empty-buffer edge case.
+                    with chunks_lock:
+                        trimmed = trim_chunks(chunks, trim_to)
+                        if trimmed or not chunks:
+                            chunks[:] = trimmed
+                            committed_time = last_commit
 
             display = " ".join(w["word"].strip() for w in committed).strip()
             if buffer:
@@ -316,7 +370,14 @@ def main():
             else:
                 writer.write(display_full)
 
-            next_tick += args.interval
+            # Fix: anchor next_tick to now if we ran over, preventing
+            # burst back-to-back Whisper calls after a slow tick.
+            now_after = time.monotonic()
+            if now_after >= next_tick + args.interval:
+                next_tick = now_after + args.interval
+            else:
+                next_tick += args.interval
+
         time.sleep(0.02)
 
     capture.stop()
